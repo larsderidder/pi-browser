@@ -4,6 +4,7 @@
  */
 
 import * as pw from 'playwright';
+import { readdirSync, readFileSync } from 'node:fs';
 import { Context } from './context';
 import type { ContextConfig } from './context';
 
@@ -16,6 +17,9 @@ export class BrowserSession {
   private _browser: pw.Browser | null = null;
   private _context: Context | null = null;
   private _mode: ConnectionMode | null = null;
+  // Chrome child pids we spawned (playwright's Browser.process() is not
+  // exposed in 1.61), captured by scanning /proc after launch.
+  private _launchedPids: number[] = [];
 
   get context(): Context | null {
     return this._context;
@@ -58,6 +62,7 @@ export class BrowserSession {
         });
         this._browser = browserContext.browser()!;
         this._context = new Context(browserContext, config);
+        this.scanLaunchedPids();
         break;
       }
 
@@ -70,6 +75,7 @@ export class BrowserSession {
         });
         const browserContext = await this._browser.newContext();
         this._context = new Context(browserContext, config);
+        this.scanLaunchedPids();
         break;
       }
     }
@@ -94,6 +100,35 @@ export class BrowserSession {
       this._browser = null;
     }
     this._mode = null;
+  }
+
+  /**
+   * Synchronously kill the chrome children we spawned. Used by process-level
+   * exit/signal handlers where async cleanup cannot run. CDP-attached browsers
+   * are not our children and are left alone.
+   */
+  killProcess(): void {
+    if (this._mode?.type === 'cdp') return;
+    for (const pid of this._launchedPids) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  }
+
+  /** Record chrome-headless-shell processes whose parent is our own pid. */
+  private scanLaunchedPids(): void {
+    this._launchedPids = [];
+    try {
+      const self = String(process.pid);
+      for (const entry of readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry)) continue;
+        let stat: string;
+        try { stat = readFileSync(`/proc/${entry}/stat`, 'utf8'); } catch { continue; }
+        if (!stat.includes('chrome-headless')) continue;
+        // stat: pid (comm) state ppid ...
+        const m = stat.match(/\) \S+ (-?\d+)/);
+        if (m && m[1] === self) this._launchedPids.push(Number(entry));
+      }
+    } catch { /* best effort */ }
   }
 
   status(): string {

@@ -831,4 +831,21 @@ export default function (pi: ExtensionAPI) {
   pi.on('session_shutdown', async () => {
     await queueBrowserOperation(() => session.disconnect());
   });
+
+  // Kill the launched browser when pi dies without running session_shutdown
+  // (SIGTERM/SIGINT or a graceful exit mid-flight). SIGKILL of pi itself cannot
+  // be caught in-process; the chrome-sweep systemd timer reaps that residue.
+  const reapBrowser = () => {
+    try { session.killProcess(); } catch { /* ignore */ }
+  };
+  process.on('exit', reapBrowser);
+  const onSignal = (sig: NodeJS.Signals) => {
+    reapBrowser();
+    // Hand the signal back: if we are the only listener, remove ours so the
+    // default action terminates the process; otherwise pi's own handler runs.
+    process.removeListener(sig, onSignal);
+    if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
 }
