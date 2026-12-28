@@ -2,21 +2,21 @@ import { describe, expect, it } from 'vitest';
 import { scopeBusctlArgs, scopeUnitName } from '../src/scope';
 
 describe('deadline scope', () => {
-  it('builds a StartTransientUnit call holding the pids with a RuntimeMaxSec deadline', () => {
+  it('builds a StartTransientUnit call holding the pids with a RuntimeMaxUSec deadline', () => {
     const args = scopeBusctlArgs('pi-browser-session-1-1.scope', [200, 201], 24 * 60 * 60 * 1000);
     expect(args).toEqual([
       'pi-browser-session-1-1.scope',
       'fail',
       '2',
       'PIDs', 'au', '2', '200', '201',
-      'RuntimeMaxSec', 't', '86400',
+      'RuntimeMaxUSec', 't', '86400000000',
       '0',
     ]);
   });
 
   it('never builds a deadline shorter than one second', () => {
     const args = scopeBusctlArgs('u.scope', [200], 400);
-    expect(args[args.indexOf('RuntimeMaxSec') + 2]).toBe('1');
+    expect(args[args.indexOf('RuntimeMaxUSec') + 2]).toBe('1000000');
   });
 
   it('sanitizes the session id into a valid unit name', () => {

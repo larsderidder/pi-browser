@@ -98,7 +98,7 @@ export default function (pi: ExtensionAPI) {
    * browsers we spawned ourselves are leased; CDP attachments are not ours
    * to close. The lease carries the lifetime contract (overarching plus
    * idle); the browser's processes also move into a systemd scope whose
-   * RuntimeMaxSec enforces the overarching bound even if this runtime dies
+   * RuntimeMaxUSec deadline enforces the overarching bound even if this runtime dies
    * uncaught. Fails soft: without a lease nothing bounds the browser's
    * lifetime, but a lease failure must never break the launch. */
   async function recordLaunchLease(ctx?: LeaseCtx): Promise<void> {
@@ -950,7 +950,7 @@ export default function (pi: ExtensionAPI) {
 
   // Clean up on session shutdown: snapshot the transcript, close the
   // browser, drop its lease. An orphaned browser - pi killed before this
-  // hook runs - is bounded by its systemd scope's RuntimeMaxSec deadline;
+  // hook runs - is bounded by its systemd scope's runtime deadline;
   // no timer of ours ever looks for residue.
   pi.on('session_shutdown', async () => {
     await disconnectAndRelease();
@@ -959,7 +959,7 @@ export default function (pi: ExtensionAPI) {
   // Kill the launched browser when pi dies without running session_shutdown
   // (SIGTERM/SIGINT or a graceful exit mid-flight). SIGKILL of pi itself
   // cannot be caught in-process; the browser's systemd scope is the bound
-  // that outlives us and stops it at its RuntimeMaxSec deadline.
+  // that outlives us and stops it at its runtime deadline.
   const reapBrowser = () => {
     try { session.killProcess(); } catch { /* ignore */ }
   };
