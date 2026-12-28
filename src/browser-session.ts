@@ -10,8 +10,8 @@ import type { ContextConfig } from './context';
 
 export type ConnectionMode =
   | { type: 'cdp'; port: number }
-  | { type: 'launch'; browserName?: 'chromium' | 'firefox' | 'webkit'; headless?: boolean }
-  | { type: 'isolated'; browserName?: 'chromium' | 'firefox' | 'webkit'; headless?: boolean };
+  | { type: 'launch'; browserName?: 'chromium' | 'firefox' | 'webkit'; headless?: boolean; storageState?: object }
+  | { type: 'isolated'; browserName?: 'chromium' | 'firefox' | 'webkit'; headless?: boolean; storageState?: object };
 
 export class BrowserSession {
   private _browser: pw.Browser | null = null;
@@ -20,6 +20,8 @@ export class BrowserSession {
   // Chrome child pids we spawned (playwright's Browser.process() is not
   // exposed in 1.61), captured by scanning /proc after launch.
   private _launchedPids: number[] = [];
+
+  constructor(private readonly _onGone?: () => void) {}
 
   get context(): Context | null {
     return this._context;
@@ -59,6 +61,7 @@ export class BrowserSession {
           headless: mode.headless ?? false,
           handleSIGINT: false,
           handleSIGTERM: false,
+          ...(mode.storageState ? { storageState: mode.storageState as any } : {}),
         });
         this._browser = browserContext.browser()!;
         this._context = new Context(browserContext, config);
@@ -86,8 +89,24 @@ export class BrowserSession {
         this._browser = null;
         this._context = null;
         this._mode = null;
+        // The browser died on its own; drop our process bookkeeping and let
+        // the owner forget the lease (the process exit path also calls this).
+        this._launchedPids = [];
+        try { this._onGone?.(); } catch { /* listener errors are not ours */ }
       }
     });
+  }
+
+  /** Pids of the chrome processes this session spawned at launch (mains and
+   * helpers; helpers follow their mains when a main is killed). */
+  launchedPids(): number[] {
+    return [...this._launchedPids];
+  }
+
+  /** True while a browser we launched ourselves is connected (never true for
+   * CDP-attached browsers, which are not ours to close). */
+  launchedBrowser(): boolean {
+    return this._browser !== null && this._browser.isConnected() && this._mode !== null && this._mode.type !== 'cdp';
   }
 
   async disconnect(): Promise<void> {
