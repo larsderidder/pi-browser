@@ -192,6 +192,17 @@ Direct file edits apply on the next settings read or launch without reloading Pi
 | `browser_close` | Close the current tab |
 | `browser_file_upload` | Upload files via an open file chooser |
 
+## Browser lifetime
+
+Every browser the extension launches carries a lease with two bounds and no timers or sweeps:
+
+- **Idle timeout** (default 30 minutes): a browser idle this long since its last tool call is closed at the next tool call on that session.
+- **Maximum lifetime** (default 24 hours): the launched browser's processes move into a systemd transient scope with a matching `RuntimeMaxSec`, so systemd itself stops a browser nobody ever calls again, even if the pi session died.
+
+On every close the extension writes a persistency transcript per session (`~/.pi/agent/pi-browser-state/<sessionId>.json`): cookies, localStorage, and the open tab URLs. When the same session calls a browser tool again, a fresh browser launches with that state applied and the pages reopened, and the session continues where the old browser stopped. A transcript older than the maximum lifetime restores nothing.
+
+Both bounds are configurable in `~/.pi/agent/pi-browser.json` as `maxLifetimeMs` and `idleTimeoutMs` (milliseconds).
+
 ## Notes
 
 - Only Chromium-based browsers support CDP attach. Firefox doesn't expose the CDP protocol.
