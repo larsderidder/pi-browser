@@ -26,7 +26,7 @@
     "playwright": "^1.52.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-coding-agent": "1.7.0",
     "typebox": "*"
   },
   "devDependencies": {

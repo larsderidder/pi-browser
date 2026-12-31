@@ -976,6 +976,19 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // Close the launched browser when the run settles: the agent's work for
+  // one prompt is done (or aborted), and an open browser would only idle
+  // toward its lease bound while its gpu-process burns a core on software
+  // rendering. The close rides the same path as disconnect, expiry, and
+  // shutdown, so the transcript snapshot lands and the next tool call
+  // restores it. CDP-attached browsers are not ours to close, and
+  // launchedBrowser() is false for them.
+  pi.on('agent_settled', async () => {
+    if (session.launchedBrowser()) {
+      await disconnectAndRelease();
+    }
+  });
+
   // Clean up on session shutdown: snapshot the transcript, close the
   // browser, drop its lease. An orphaned browser - pi killed before this
   // hook runs - is bounded by its systemd scope's runtime deadline;

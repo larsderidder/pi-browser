@@ -22,13 +22,14 @@ type RegisteredTool = {
 function registerExtension() {
   const registerTool = vi.fn<(tool: RegisteredTool) => void>();
   const registerCommand = vi.fn<ExtensionAPI['registerCommand']>();
-  const on = vi.fn<(event: string, handler: () => Promise<void>) => void>();
+  const on = vi.fn<(event: string, handler: (event?: unknown) => Promise<void>) => void>();
   const notify = vi.fn();
   browserExtension({ registerTool, registerCommand, on } as unknown as ExtensionAPI);
   const command = registerCommand.mock.calls.find(([name]) => name === 'browser')![1];
   const context = { ui: { notify } } as unknown as ExtensionCommandContext;
   return {
     notify,
+    settled: async () => on.mock.calls.find(([event]) => event === 'agent_settled')![1]({ aborted: false }),
     shutdown: async () => on.mock.calls.find(([event]) => event === 'session_shutdown')![1](),
     command: async (args: string) => command.handler(args, context),
     tool: async () => {
@@ -59,6 +60,7 @@ describe('browser auto-launch configuration', () => {
     };
     browserContext = {
       browser: () => browser, pages: () => [], on: vi.fn(),
+      storageState: vi.fn(async () => ({ cookies: [], origins: [] })),
     } as unknown as pw.BrowserContext;
     browser.contexts.mockReturnValue([browserContext]);
     vi.mocked(pw.chromium.launchPersistentContext).mockResolvedValue(browserContext);
@@ -339,5 +341,40 @@ describe('browser auto-launch configuration', () => {
     await extension.command('auto-launch on');
     expect(extension.notify).toHaveBeenCalledWith(expect.stringContaining(filename), 'error');
     expect(await fs.readFile(filename, 'utf8')).toBe('{');
+  });
+
+  it('closes a launched browser when the run settles and restores it on the next call', async () => {
+    await fs.writeFile(filename, JSON.stringify({ toolAutoLaunch: true, headless: true }));
+    const extension = registerExtension();
+    await extension.tool();
+    expect(pw.chromium.launchPersistentContext).toHaveBeenCalledTimes(1);
+
+    await extension.settled();
+
+    expect(browser.close).toHaveBeenCalledTimes(1);
+    expect(await fs.readdir(path.join(directory, 'pi-browser-leases'))).toEqual([]);
+    const transcript = await fs.readFile(path.join(directory, 'pi-browser-state', 'no-session.json'), 'utf8');
+    expect(JSON.parse(transcript)).toMatchObject({ sessionId: '', openPages: [] });
+
+    await extension.tool();
+
+    expect(pw.chromium.launchPersistentContext).toHaveBeenCalledTimes(2);
+    expect(pw.chromium.launchPersistentContext).toHaveBeenCalledWith('', expect.objectContaining({ storageState: { cookies: [], origins: [] } }));
+  });
+
+  it('leaves a CDP-attached browser open when the run settles', async () => {
+    const extension = registerExtension();
+    await extension.command('connect 9223');
+    await extension.tool();
+    await extension.settled();
+    expect(browser.close).not.toHaveBeenCalled();
+    await expect(fs.access(path.join(directory, 'pi-browser-leases'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('treats a settle with no browser as a no-op', async () => {
+    const extension = registerExtension();
+    await expect(extension.settled()).resolves.toBeUndefined();
+    expect(pw.chromium.launchPersistentContext).not.toHaveBeenCalled();
+    expect(browser.close).not.toHaveBeenCalled();
   });
 });

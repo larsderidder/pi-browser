@@ -71,7 +71,7 @@ If you run multiple browsers at the same time, give each a different port. Two b
 /browser headless off
 ```
 
-Once connected, the browser tools are available for the rest of the session.
+Once connected, the browser tools are available for the rest of the session. A browser the extension launched itself closes when the agent's run settles (and on `/browser disconnect` or session shutdown), after saving its cookies and open pages so the next tool call relaunches and restores it; a browser attached over CDP stays open until you detach it.
 
 ### Configuration
 
