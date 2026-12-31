@@ -270,7 +270,7 @@ describe('browser auto-launch configuration', () => {
   it('persists tool auto-launch changes without launching until a tool needs a browser', async () => {
     const extension = registerExtension();
     await extension.command('tool-auto-launch on');
-    expect(JSON.parse(await fs.readFile(filename, 'utf8'))).toEqual({ autoLaunch: false, toolAutoLaunch: true, headless: false });
+    expect(JSON.parse(await fs.readFile(filename, 'utf8'))).toEqual({ autoLaunch: false, toolAutoLaunch: true, headless: false, idleTimeoutMs: 1800000 });
     expect(pw.chromium.launchPersistentContext).not.toHaveBeenCalled();
     await extension.tool();
     expect(pw.chromium.launchPersistentContext).toHaveBeenCalledTimes(1);
@@ -293,7 +293,7 @@ describe('browser auto-launch configuration', () => {
     await extension.command('headless on');
     await extension.command('launch firefox');
     expect(pw.firefox.launchPersistentContext).toHaveBeenCalledWith('', expect.objectContaining({ headless: true }));
-    expect(JSON.parse(await fs.readFile(filename, 'utf8'))).toEqual({ autoLaunch: false, toolAutoLaunch: false, headless: true });
+    expect(JSON.parse(await fs.readFile(filename, 'utf8'))).toEqual({ autoLaunch: false, toolAutoLaunch: false, headless: true, idleTimeoutMs: 1800000 });
   });
 
   it('reads direct file edits before the next disconnected tool call', async () => {

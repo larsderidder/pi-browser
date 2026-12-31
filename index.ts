@@ -28,6 +28,10 @@ import { Type } from 'typebox';
 import { BrowserSession } from './src/browser-session';
 import { BrowserSettingsStore, type BrowserSettings } from './src/settings';
 import { BrowserToolResult } from './src/response';
+import { writeLease, clearLease, leaseDir, leaseExpired, touchLease } from './src/lease';
+import type { BrowserLease } from './src/lease';
+import { saveState, loadState, consumeState, stateDir } from './src/state';
+import { moveToDeadlineScope, livePids } from './src/scope';
 import type { Context } from './src/context';
 import type { Tool } from './src/tool';
 
@@ -53,6 +57,10 @@ import storageTools from './src/tools/storage';
 // Helper type so params coming from pi can be cast safely
 type Params = Record<string, any>;
 
+/** Minimal shape of the execution context the tools receive; carries the
+ * owning session so a lease can name it. */
+type LeaseCtx = { sessionManager?: { getSessionId?: () => string | undefined } };
+
 const DEFAULT_CONFIG = { timeouts: { action: 10000, navigation: 30000 } };
 
 function makeTool(getContext: () => Promise<Context>, tool: Tool) {
@@ -65,14 +73,129 @@ function makeTool(getContext: () => Promise<Context>, tool: Tool) {
 }
 
 export default function (pi: ExtensionAPI) {
-  const session = new BrowserSession();
+  const session = new BrowserSession(() => {
+    // The browser died without us (crash, manual kill): forget the lease.
+    // Its systemd scope already stopped it if the overarching deadline
+    // passed; an immediate clear keeps the lease directory truthful.
+    if (currentLease) {
+      void clearLease(currentLease);
+      currentLease = null;
+    }
+    currentLeaseRecord = null;
+  });
   const settings = new BrowserSettingsStore(path.join(getAgentDir(), 'pi-browser.json'));
+  const leases = leaseDir(getAgentDir());
+  const states = stateDir(getAgentDir());
+  let currentLease: string | null = null;
+  // The lifetime contract in memory mirrors the lease file: written at
+  // launch, stamped with lastUseAt on every tool call, judged by
+  // leaseExpired at the call, never on a timer.
+  let currentLeaseRecord: BrowserLease | null = null;
   let toolLaunchPromise: Promise<void> | undefined;
   let browserOperation: Promise<void> = Promise.resolve();
 
-  async function getContext(): Promise<Context> {
+  /** Bind the running browser to this session: one lease per launch. Only
+   * browsers we spawned ourselves are leased; CDP attachments are not ours
+   * to close. The lease carries the lifetime contract: one flat idle bound.
+   * The browser's processes also move into a systemd scope whose deadline
+   * starts at one idle window and is pushed back on every tool call, so
+   * systemd stops a forgotten browser one idle window after its last use
+   * even if this runtime dies uncaught. Fails soft: without a lease nothing
+   * bounds the browser's lifetime, but a lease failure must never break the
+   * launch. */
+  async function recordLaunchLease(ctx?: LeaseCtx): Promise<void> {
+    if (currentLeaseRecord || !session.launchedBrowser()) return;
+    const sessionId = ctx?.sessionManager?.getSessionId?.() ?? '';
+    const config = await settings.load();
+    const now = new Date().toISOString();
+    currentLeaseRecord = {
+      sessionId,
+      ownerPid: process.pid,
+      pids: session.launchedPids(),
+      bornAt: now,
+      lastUseAt: now,
+      idleTimeoutMs: config.idleTimeoutMs,
+    };
+    currentLease = await writeLease(leases, currentLeaseRecord);
+    void moveToDeadlineScope(currentLeaseRecord.pids, sessionId, config.idleTimeoutMs).then((moved) => {
+      if (currentLeaseRecord && moved) {
+        currentLeaseRecord = { ...currentLeaseRecord, scopeUnit: moved.unit };
+        void touchLease(leases, currentLeaseRecord);
+      }
+    });
+  }
+
+  /** Capture the persistency transcript for a launched browser: Playwright
+   * storage state plus the open page URLs, one file per session. Written on
+   * every close - expiry, disconnect, session shutdown - so a later tool
+   * call on the same session can restore it. Fails soft. */
+  async function snapshotBrowserState(): Promise<void> {
+    const record = currentLeaseRecord;
+    const context = session.context;
+    if (!record || !context || !session.launchedBrowser()) return;
+    try {
+      const storageState = await context.browserContext().storageState();
+      const openPages = context.tabs().map(t => t.page.url()).filter(url => url && url !== 'about:blank');
+      await saveState(states, { sessionId: record.sessionId, savedAt: new Date().toISOString(), storageState, openPages });
+    } catch {
+      /* best effort */
+    }
+  }
+
+  /** Release the browser and its lease, keeping the persistency transcript
+   * for a later restore. Every close goes through here: the shutdown hook,
+   * the /browser disconnect command, and the call-time lease expiry. */
+  async function disconnectAndRelease(): Promise<void> {
+    await snapshotBrowserState();
+    await queueBrowserOperation(() => session.disconnect());
+    if (currentLease) {
+      await clearLease(currentLease);
+      currentLease = null;
+    }
+    currentLeaseRecord = null;
+  }
+
+  /** The single choke point every tool call passes through. Touches the
+   * lease's last-use stamp and enforces the lifetime contract lazily: an
+   * expired lease closes the browser here, at the call, never on a timer. A
+   * call after a close then relaunches and restores the persistency
+   * transcript, so the session continues where the old browser stopped. */
+  async function getContext(ctx?: LeaseCtx): Promise<Context> {
     if (session.context) {
-      return session.context;
+      const record = currentLeaseRecord;
+      if (record) {
+        if (leaseExpired(record)) {
+          await disconnectAndRelease();
+        } else {
+          currentLeaseRecord = { ...record, lastUseAt: new Date().toISOString() };
+          void touchLease(leases, currentLeaseRecord);
+          // Reset the flat bound to one idle window from this call: systemd
+          // keeps RuntimeMaxUSec const on a running scope, so the reset moves
+          // the browser's live processes into a fresh deadline scope and the
+          // emptied old scope is collected. A launch that missed its scope
+          // gets bounded here for the first time; a call racing the launch's
+          // move simply misses one reset and the next call catches up.
+          const live = livePids(record.pids);
+          if (live.length === 0) {
+            // Every pid is dead: the browser closed under us - its scope
+            // deadline or a SIGKILL took it. Forget the lease so the next
+            // call relaunches cleanly.
+            currentLeaseRecord = null;
+            void clearLease(currentLease);
+            currentLease = null;
+          } else {
+            void moveToDeadlineScope(live, record.sessionId, record.idleTimeoutMs).then((moved) => {
+              if (currentLeaseRecord && moved) {
+                currentLeaseRecord = { ...currentLeaseRecord, scopeUnit: moved.unit };
+                void touchLease(leases, currentLeaseRecord);
+              }
+            });
+          }
+        }
+      }
+      if (session.context) {
+        return session.context;
+      }
     }
     if (!toolLaunchPromise) {
       // Share settings lookup and launch so parallel tool calls cannot open two browsers.
@@ -84,7 +207,18 @@ export default function (pi: ExtensionAPI) {
         if (!config.toolAutoLaunch) {
           throw new Error('Browser not connected. Use /browser connect [port], /browser launch, or enable /browser tool-auto-launch on.');
         }
-        await session.connect({ type: 'launch', browserName: 'chromium', headless: config.headless }, DEFAULT_CONFIG);
+        // Restore this session's previous browser when one closed earlier:
+        // the storage state rides the launch, the pages reopen after. A
+        // transcript past the idle bound restores nothing.
+        const sessionId = ctx?.sessionManager?.getSessionId?.() ?? '';
+        const transcript = await loadState(states, sessionId);
+        const fresh = transcript && Date.parse(transcript.savedAt) + config.idleTimeoutMs > Date.now() ? transcript : null;
+        await session.connect({ type: 'launch', browserName: 'chromium', headless: config.headless, storageState: fresh?.storageState }, DEFAULT_CONFIG);
+        await recordLaunchLease(ctx);
+        if (fresh && session.context) {
+          await reopenPages(session.context, fresh.openPages);
+          await consumeState(states, sessionId);
+        }
       }).finally(() => {
         toolLaunchPromise = undefined;
       });
@@ -95,6 +229,20 @@ export default function (pi: ExtensionAPI) {
       throw new Error('Browser disconnected during tool auto-launch.');
     }
     return context;
+  }
+
+  /** Reopen the transcript's pages into a fresh browser: the first URL takes
+   * the initial blank tab, the rest open behind it. A page that fails to
+   * navigate leaves the browser usable; restoration is best effort. */
+  async function reopenPages(context: Context, urls: string[]): Promise<void> {
+    for (const [index, url] of urls.entries()) {
+      try {
+        const tab = index === 0 ? await context.ensureTab() : await context.newTab();
+        await tab.navigate(url);
+      } catch {
+        /* best effort */
+      }
+    }
   }
 
   function queueBrowserOperation(operation: () => Promise<void>): Promise<void> {
@@ -115,9 +263,9 @@ export default function (pi: ExtensionAPI) {
     toolMap.set(t.schema.name, t);
   }
 
-  function run(name: string) {
+  function run(name: string, ctx?: LeaseCtx) {
     const tool = toolMap.get(name)!;
-    return makeTool(getContext, tool);
+    return makeTool(() => getContext(ctx), tool);
   }
 
   // ---------- Navigation ----------
@@ -127,8 +275,8 @@ export default function (pi: ExtensionAPI) {
     label: 'Navigate to URL',
     description: 'Navigate to a URL',
     parameters: Type.Object({ url: Type.String({ description: 'URL to navigate to' }) }),
-    async execute(_id, params) {
-      const r = await run('browser_navigate')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_navigate', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -138,8 +286,8 @@ export default function (pi: ExtensionAPI) {
     label: 'Go back',
     description: 'Go back to the previous page in the history',
     parameters: Type.Object({}),
-    async execute(_id, params) {
-      const r = await run('browser_navigate_back')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_navigate_back', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -149,8 +297,8 @@ export default function (pi: ExtensionAPI) {
     label: 'Reload page',
     description: 'Reload the current page',
     parameters: Type.Object({}),
-    async execute(_id, params) {
-      const r = await run('browser_reload')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_reload', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -169,8 +317,8 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       selector: Type.Optional(Type.String({ description: 'CSS selector for partial snapshot' })),
     }) as any,
-    async execute(_id, params) {
-      const r = await run('browser_snapshot')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_snapshot', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -185,8 +333,8 @@ export default function (pi: ExtensionAPI) {
       fullPage: Type.Optional(Type.Boolean({ description: 'Capture the full scrollable page' })),
       filename: Type.Optional(Type.String({ minLength: 1, description: 'Path to save the screenshot to. Relative paths resolve against the current working directory; parent directories are created and existing files are overwritten. Omit to only return the image inline.' })),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_take_screenshot')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_take_screenshot', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -205,8 +353,8 @@ export default function (pi: ExtensionAPI) {
       button: Type.Optional(Type.String({ description: 'Mouse button: left, right, or middle' })),
       modifiers: Type.Optional(Type.Array(Type.String(), { description: 'Modifier keys: Alt, Control, Shift, Meta' })),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_click')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_click', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -220,8 +368,8 @@ export default function (pi: ExtensionAPI) {
       selector: Type.Optional(Type.String({ description: 'CSS selector' })),
       element: Type.Optional(Type.String({ description: 'Human-readable element description' })),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_hover')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_hover', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -236,8 +384,8 @@ export default function (pi: ExtensionAPI) {
       element: Type.Optional(Type.String({ description: 'Human-readable element description' })),
       values: Type.Array(Type.String(), { description: 'Values to select' }),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_select_option')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_select_option', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -254,8 +402,8 @@ export default function (pi: ExtensionAPI) {
       endSelector: Type.Optional(Type.String({ description: 'Target CSS selector' })),
       endElement: Type.Optional(Type.String({ description: 'Target element description' })),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_drag')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_drag', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -274,8 +422,8 @@ export default function (pi: ExtensionAPI) {
       submit: Type.Optional(Type.Boolean({ description: 'Press Enter after typing' })),
       slowly: Type.Optional(Type.Boolean({ description: 'Type one character at a time' })),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_type')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_type', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -287,8 +435,8 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       key: Type.String({ description: 'Key name such as ArrowLeft, Enter, or a character like a' }),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_press_key')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_press_key', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -306,8 +454,8 @@ export default function (pi: ExtensionAPI) {
         value: Type.String({ description: 'Value to fill' }),
       }), { description: 'Fields to fill' }),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_fill_form')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_fill_form', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -322,8 +470,8 @@ export default function (pi: ExtensionAPI) {
       action: Type.String({ description: 'list, new, close, or select' }),
       index: Type.Optional(Type.Number({ description: 'Tab index for close/select' })),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_tabs')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_tabs', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -340,8 +488,8 @@ export default function (pi: ExtensionAPI) {
       selector: Type.Optional(Type.String({ description: 'CSS selector' })),
       element: Type.Optional(Type.String({ description: 'Human-readable element description' })),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_evaluate')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_evaluate', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -357,8 +505,8 @@ export default function (pi: ExtensionAPI) {
       text: Type.Optional(Type.String({ description: 'Text to wait to appear' })),
       textGone: Type.Optional(Type.String({ description: 'Text to wait to disappear' })),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_wait_for')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_wait_for', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -370,8 +518,8 @@ export default function (pi: ExtensionAPI) {
     label: 'Close page',
     description: 'Close the current browser page',
     parameters: Type.Object({}),
-    async execute(_id, params) {
-      const r = await run('browser_close')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_close', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -384,8 +532,8 @@ export default function (pi: ExtensionAPI) {
       width: Type.Number({ description: 'Width in pixels' }),
       height: Type.Number({ description: 'Height in pixels' }),
     }),
-    async execute(_id, params) {
-      const r = await run('browser_resize')(params as Params);
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const r = await run('browser_resize', ctx)(params as Params);
       return { content: r.content as any, details: r.details };
     },
   });
@@ -400,7 +548,7 @@ export default function (pi: ExtensionAPI) {
       x: Type.Number({ description: 'X coordinate' }),
       y: Type.Number({ description: 'Y coordinate' }),
     }),
-    async execute(_id, params) { const r = await run('browser_mouse_move_xy')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_mouse_move_xy', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -414,7 +562,7 @@ export default function (pi: ExtensionAPI) {
       clickCount: Type.Optional(Type.Number({ description: 'Number of clicks' })),
       delay: Type.Optional(Type.Number({ description: 'Delay between mousedown and mouseup in ms' })),
     }),
-    async execute(_id, params) { const r = await run('browser_mouse_click_xy')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_mouse_click_xy', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -427,7 +575,7 @@ export default function (pi: ExtensionAPI) {
       endX: Type.Number({ description: 'End X' }),
       endY: Type.Number({ description: 'End Y' }),
     }),
-    async execute(_id, params) { const r = await run('browser_mouse_drag_xy')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_mouse_drag_xy', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -435,7 +583,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Mouse button down',
     description: 'Press and hold a mouse button',
     parameters: Type.Object({ button: Type.Optional(Type.String({ description: 'left, right, or middle' })) }),
-    async execute(_id, params) { const r = await run('browser_mouse_down')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_mouse_down', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -443,7 +591,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Mouse button up',
     description: 'Release a mouse button',
     parameters: Type.Object({ button: Type.Optional(Type.String({ description: 'left, right, or middle' })) }),
-    async execute(_id, params) { const r = await run('browser_mouse_up')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_mouse_up', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -454,7 +602,7 @@ export default function (pi: ExtensionAPI) {
       deltaX: Type.Optional(Type.Number({ description: 'Horizontal scroll amount' })),
       deltaY: Type.Optional(Type.Number({ description: 'Vertical scroll amount' })),
     }),
-    async execute(_id, params) { const r = await run('browser_mouse_wheel')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_mouse_wheel', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   // ---------- Console ----------
@@ -466,7 +614,7 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       level: Type.Optional(Type.String({ description: 'Minimum level to return: error, warning, info, debug (default: info)' })),
     }),
-    async execute(_id, params) { const r = await run('browser_console_messages')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_console_messages', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -474,7 +622,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Clear console',
     description: 'Clear recorded console messages',
     parameters: Type.Object({}),
-    async execute(_id, params) { const r = await run('browser_console_clear')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_console_clear', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   // ---------- Dialogs ----------
@@ -487,7 +635,7 @@ export default function (pi: ExtensionAPI) {
       accept: Type.Boolean({ description: 'true to accept, false to dismiss' }),
       promptText: Type.Optional(Type.String({ description: 'Text to enter for prompt dialogs' })),
     }),
-    async execute(_id, params) { const r = await run('browser_handle_dialog')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_handle_dialog', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   // ---------- Files ----------
@@ -499,7 +647,7 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       paths: Type.Optional(Type.Array(Type.String(), { description: 'Absolute paths to files to upload' })),
     }),
-    async execute(_id, params) { const r = await run('browser_file_upload')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_file_upload', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   // ---------- Network ----------
@@ -514,7 +662,7 @@ export default function (pi: ExtensionAPI) {
       requestHeaders: Type.Optional(Type.Boolean({ description: 'Include request headers. Default: false' })),
       filter: Type.Optional(Type.String({ description: 'Regex to filter URLs (e.g. "/api/.*user")' })),
     }),
-    async execute(_id, params) { const r = await run('browser_network_requests')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_network_requests', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -522,7 +670,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Clear network requests',
     description: 'Clear recorded network requests',
     parameters: Type.Object({}),
-    async execute(_id, params) { const r = await run('browser_network_clear')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_network_clear', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -530,7 +678,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Set network state',
     description: 'Set the browser to online or offline mode',
     parameters: Type.Object({ state: Type.String({ description: 'online or offline' }) }),
-    async execute(_id, params) { const r = await run('browser_network_state_set')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_network_state_set', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   // ---------- Routes ----------
@@ -547,7 +695,7 @@ export default function (pi: ExtensionAPI) {
       headers: Type.Optional(Type.Array(Type.String(), { description: 'Headers to add in "Name: Value" format' })),
       removeHeaders: Type.Optional(Type.String({ description: 'Comma-separated header names to remove' })),
     }),
-    async execute(_id, params) { const r = await run('browser_route')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_route', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -555,7 +703,7 @@ export default function (pi: ExtensionAPI) {
     label: 'List routes',
     description: 'List all active network route mocks',
     parameters: Type.Object({}),
-    async execute(_id, params) { const r = await run('browser_route_list')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_route_list', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -563,7 +711,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Remove routes',
     description: 'Remove network route mocks matching a pattern, or all if no pattern given',
     parameters: Type.Object({ pattern: Type.Optional(Type.String({ description: 'URL pattern to remove' })) }),
-    async execute(_id, params) { const r = await run('browser_unroute')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_unroute', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   // ---------- Cookies ----------
@@ -576,7 +724,7 @@ export default function (pi: ExtensionAPI) {
       domain: Type.Optional(Type.String({ description: 'Filter by domain' })),
       path: Type.Optional(Type.String({ description: 'Filter by path' })),
     }),
-    async execute(_id, params) { const r = await run('browser_cookie_list')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_cookie_list', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -584,7 +732,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Get cookie',
     description: 'Get a specific cookie by name',
     parameters: Type.Object({ name: Type.String({ description: 'Cookie name' }) }),
-    async execute(_id, params) { const r = await run('browser_cookie_get')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_cookie_get', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -601,7 +749,7 @@ export default function (pi: ExtensionAPI) {
       secure: Type.Optional(Type.Boolean()),
       sameSite: Type.Optional(Type.String({ description: 'Strict, Lax, or None' })),
     }),
-    async execute(_id, params) { const r = await run('browser_cookie_set')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_cookie_set', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -609,7 +757,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Delete cookie',
     description: 'Delete a specific cookie by name',
     parameters: Type.Object({ name: Type.String({ description: 'Cookie name' }) }),
-    async execute(_id, params) { const r = await run('browser_cookie_delete')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_cookie_delete', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -617,7 +765,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Clear cookies',
     description: 'Clear all cookies',
     parameters: Type.Object({}),
-    async execute(_id, params) { const r = await run('browser_cookie_clear')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_cookie_clear', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   // ---------- localStorage ----------
@@ -631,7 +779,7 @@ export default function (pi: ExtensionAPI) {
     pi.registerTool({
       name, label, description: desc,
       parameters: Type.Object({}),
-      async execute(_id, params) { const r = await run(name)(params as Params); return { content: r.content as any, details: r.details }; },
+      async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run(name)(params as Params); return { content: r.content as any, details: r.details }; },
     });
   }
 
@@ -644,7 +792,7 @@ export default function (pi: ExtensionAPI) {
     pi.registerTool({
       name, label, description: desc,
       parameters: Type.Object({ key: Type.String({ description: `${store} key` }) }),
-      async execute(_id, params) { const r = await run(name)(params as Params); return { content: r.content as any, details: r.details }; },
+      async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run(name)(params as Params); return { content: r.content as any, details: r.details }; },
     });
   }
 
@@ -658,7 +806,7 @@ export default function (pi: ExtensionAPI) {
         key: Type.String({ description: `${store} key` }),
         value: Type.String({ description: 'Value to set' }),
       }),
-      async execute(_id, params) { const r = await run(name)(params as Params); return { content: r.content as any, details: r.details }; },
+      async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run(name)(params as Params); return { content: r.content as any, details: r.details }; },
     });
   }
 
@@ -669,7 +817,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Save storage state',
     description: 'Save cookies and localStorage to a JSON file',
     parameters: Type.Object({ filename: Type.Optional(Type.String({ description: 'File path to save to' })) }),
-    async execute(_id, params) { const r = await run('browser_storage_state')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_storage_state', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   pi.registerTool({
@@ -677,7 +825,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Restore storage state',
     description: 'Restore cookies and localStorage from a previously saved file',
     parameters: Type.Object({ filename: Type.String({ description: 'Path to storage state JSON file' }) }),
-    async execute(_id, params) { const r = await run('browser_set_storage_state')(params as Params); return { content: r.content as any, details: r.details }; },
+    async execute(_id, params, _signal, _onUpdate, ctx) { const r = await run('browser_set_storage_state', ctx)(params as Params); return { content: r.content as any, details: r.details }; },
   });
 
   // ---------- /browser command ----------
@@ -806,6 +954,7 @@ export default function (pi: ExtensionAPI) {
           await queueBrowserOperation(async () => {
             const config = await settings.load();
             await session.connect({ type: 'launch', browserName, headless: config.headless }, DEFAULT_CONFIG);
+            await recordLaunchLease(ctx);
           });
           ctx.ui.notify(`Launched ${browserName}.`, 'info');
         } catch (e: any) {
@@ -815,7 +964,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (sub === 'disconnect') {
-        await queueBrowserOperation(() => session.disconnect());
+        await disconnectAndRelease();
         ctx.ui.notify('Browser disconnected.', 'info');
         return;
       }
@@ -827,8 +976,29 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  // Clean up on session shutdown
+  // Clean up on session shutdown: snapshot the transcript, close the
+  // browser, drop its lease. An orphaned browser - pi killed before this
+  // hook runs - is bounded by its systemd scope's runtime deadline;
+  // no timer of ours ever looks for residue.
   pi.on('session_shutdown', async () => {
-    await queueBrowserOperation(() => session.disconnect());
+    await disconnectAndRelease();
   });
+
+  // Kill the launched browser when pi dies without running session_shutdown
+  // (SIGTERM/SIGINT or a graceful exit mid-flight). SIGKILL of pi itself
+  // cannot be caught in-process; the browser's systemd scope is the bound
+  // that outlives us and stops it at its runtime deadline.
+  const reapBrowser = () => {
+    try { session.killProcess(); } catch { /* ignore */ }
+  };
+  process.on('exit', reapBrowser);
+  const onSignal = (sig: NodeJS.Signals) => {
+    reapBrowser();
+    // Hand the signal back: if we are the only listener, remove ours so the
+    // default action terminates the process; otherwise pi's own handler runs.
+    process.removeListener(sig, onSignal);
+    if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
 }
