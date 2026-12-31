@@ -990,11 +990,18 @@ export default function (pi: ExtensionAPI) {
   });
 
   // Clean up on session shutdown: snapshot the transcript, close the
-  // browser, drop its lease. An orphaned browser - pi killed before this
-  // hook runs - is bounded by its systemd scope's runtime deadline;
-  // no timer of ours ever looks for residue.
+  // browser, drop its lease, and remove this instance's process listeners
+  // (the close already happened, so their crash safety is spent). Without
+  // the removal, every session hosted in a shared runtime - pi-web's
+  // sessiond - accumulates another exit/SIGINT/SIGTERM listener set and
+  // Node warns past ten. An orphaned browser - pi killed before this hook
+  // runs - is bounded by its systemd scope's runtime deadline; no timer of
+  // ours ever looks for residue.
   pi.on('session_shutdown', async () => {
     await disconnectAndRelease();
+    process.removeListener('exit', reapBrowser);
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
   });
 
   // Kill the launched browser when pi dies without running session_shutdown

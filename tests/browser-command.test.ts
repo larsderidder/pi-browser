@@ -377,4 +377,24 @@ describe('browser auto-launch configuration', () => {
     expect(pw.chromium.launchPersistentContext).not.toHaveBeenCalled();
     expect(browser.close).not.toHaveBeenCalled();
   });
+
+  it('removes its process listeners at shutdown so shared runtimes do not accumulate them', async () => {
+    const before = {
+      exit: process.listenerCount('exit'),
+      sigint: process.listenerCount('SIGINT'),
+      sigterm: process.listenerCount('SIGTERM'),
+    };
+    await fs.writeFile(filename, JSON.stringify({ toolAutoLaunch: true }));
+    const extension = registerExtension();
+    await extension.tool();
+    expect(process.listenerCount('exit')).toBe(before.exit + 1);
+    expect(process.listenerCount('SIGINT')).toBe(before.sigint + 1);
+    expect(process.listenerCount('SIGTERM')).toBe(before.sigterm + 1);
+
+    await extension.shutdown();
+
+    expect(process.listenerCount('exit')).toBe(before.exit);
+    expect(process.listenerCount('SIGINT')).toBe(before.sigint);
+    expect(process.listenerCount('SIGTERM')).toBe(before.sigterm);
+  });
 });
