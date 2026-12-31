@@ -194,14 +194,13 @@ Direct file edits apply on the next settings read or launch without reloading Pi
 
 ## Browser lifetime
 
-Every browser the extension launches carries a lease with two bounds and no timers or sweeps:
+Every browser the extension launches carries one bound and no timers or sweeps:
 
-- **Idle timeout** (default 30 minutes): a browser idle this long since its last tool call is closed at the next tool call on that session.
-- **Maximum lifetime** (default 24 hours): the launched browser's processes move into a systemd transient scope with a matching `RuntimeMaxSec`, so systemd itself stops a browser nobody ever calls again, even if the pi session died.
+- **Idle bound** (default 30 minutes): the browser's processes move into a systemd transient scope whose deadline starts at one idle window; every tool call pushes the deadline back to one window after that call. systemd itself stops the browser one window after its last use - whether the session went quiet or died outright - with no scanning process anywhere.
 
 On every close the extension writes a persistency transcript per session (`~/.pi/agent/pi-browser-state/<sessionId>.json`): cookies, localStorage, and the open tab URLs. When the same session calls a browser tool again, a fresh browser launches with that state applied and the pages reopened, and the session continues where the old browser stopped. A transcript older than the maximum lifetime restores nothing.
 
-Both bounds are configurable in `~/.pi/agent/pi-browser.json` as `maxLifetimeMs` and `idleTimeoutMs` (milliseconds).
+The bound is configurable in `~/.pi/agent/pi-browser.json` as `idleTimeoutMs` (milliseconds). A legacy `maxLifetimeMs` key is accepted and ignored.
 
 ## Notes
 

@@ -2,15 +2,15 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_MAX_LIFETIME_MS } from './lease';
+import { DEFAULT_IDLE_TIMEOUT_MS } from './lease';
 
 export type BrowserSettings = {
   autoLaunch: boolean;
   toolAutoLaunch: boolean;
   headless: boolean;
-  /** Overarching lease lifetime in milliseconds (default: 24h). */
-  maxLifetimeMs: number;
-  /** Idle bound in milliseconds, measured from the last tool call (default: 30min). */
+  /** Idle bound in milliseconds, measured from the last tool call. A browser
+   * is closed one bound after its last use, whether idle or forgotten
+   * (default: 30min). */
   idleTimeoutMs: number;
 };
 
@@ -27,7 +27,7 @@ export class BrowserSettingsStore {
       content = await fs.readFile(this.filename, 'utf8');
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-        return { autoLaunch: false, toolAutoLaunch: false, headless: false, maxLifetimeMs: DEFAULT_MAX_LIFETIME_MS, idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS };
+        return { autoLaunch: false, toolAutoLaunch: false, headless: false, idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS };
       }
       throw new Error(`Cannot read browser settings at ${this.filename}`, { cause: error });
     }
@@ -41,7 +41,6 @@ export class BrowserSettingsStore {
         autoLaunch: false,
         toolAutoLaunch: false,
         headless: false,
-        maxLifetimeMs: DEFAULT_MAX_LIFETIME_MS,
         idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
       };
       const booleanKeys = ['autoLaunch', 'toolAutoLaunch', 'headless'];
@@ -51,18 +50,20 @@ export class BrowserSettingsStore {
             throw new Error(`${key} must be a boolean.`);
           }
           settings[key as 'autoLaunch' | 'toolAutoLaunch' | 'headless'] = setting;
-        } else if (key === 'maxLifetimeMs' || key === 'idleTimeoutMs') {
+        } else if (key === 'idleTimeoutMs') {
           if (typeof setting !== 'number' || !Number.isFinite(setting) || setting <= 0) {
             throw new Error(`${key} must be a positive number of milliseconds.`);
           }
           settings[key] = setting;
+        } else if (key === 'maxLifetimeMs') {
+          // Legacy key from the two-bound contract: accepted, no longer read.
         } else {
           throw new Error(`Unknown setting: ${key}`);
         }
       }
       return settings;
     } catch (error) {
-      throw new Error(`Invalid browser settings at ${this.filename}. Expected autoLaunch, toolAutoLaunch, and headless booleans plus optional maxLifetimeMs and idleTimeoutMs numbers.`, { cause: error });
+      throw new Error(`Invalid browser settings at ${this.filename}. Expected autoLaunch, toolAutoLaunch, and headless booleans plus an optional idleTimeoutMs number.`, { cause: error });
     }
   }
 

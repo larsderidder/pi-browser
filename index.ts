@@ -31,7 +31,7 @@ import { BrowserToolResult } from './src/response';
 import { writeLease, clearLease, leaseDir, leaseExpired, touchLease } from './src/lease';
 import type { BrowserLease } from './src/lease';
 import { saveState, loadState, consumeState, stateDir } from './src/state';
-import { moveToDeadlineScope } from './src/scope';
+import { moveToDeadlineScope, extendDeadlineScope } from './src/scope';
 import type { Context } from './src/context';
 import type { Tool } from './src/tool';
 
@@ -96,11 +96,13 @@ export default function (pi: ExtensionAPI) {
 
   /** Bind the running browser to this session: one lease per launch. Only
    * browsers we spawned ourselves are leased; CDP attachments are not ours
-   * to close. The lease carries the lifetime contract (overarching plus
-   * idle); the browser's processes also move into a systemd scope whose
-   * RuntimeMaxUSec deadline enforces the overarching bound even if this runtime dies
-   * uncaught. Fails soft: without a lease nothing bounds the browser's
-   * lifetime, but a lease failure must never break the launch. */
+   * to close. The lease carries the lifetime contract: one flat idle bound.
+   * The browser's processes also move into a systemd scope whose deadline
+   * starts at one idle window and is pushed back on every tool call, so
+   * systemd stops a forgotten browser one idle window after its last use
+   * even if this runtime dies uncaught. Fails soft: without a lease nothing
+   * bounds the browser's lifetime, but a lease failure must never break the
+   * launch. */
   async function recordLaunchLease(ctx?: LeaseCtx): Promise<void> {
     if (currentLeaseRecord || !session.launchedBrowser()) return;
     const sessionId = ctx?.sessionManager?.getSessionId?.() ?? '';
@@ -112,11 +114,15 @@ export default function (pi: ExtensionAPI) {
       pids: session.launchedPids(),
       bornAt: now,
       lastUseAt: now,
-      maxLifetimeMs: config.maxLifetimeMs,
       idleTimeoutMs: config.idleTimeoutMs,
     };
     currentLease = await writeLease(leases, currentLeaseRecord);
-    void moveToDeadlineScope(currentLeaseRecord.pids, sessionId, config.maxLifetimeMs);
+    void moveToDeadlineScope(currentLeaseRecord.pids, sessionId, config.idleTimeoutMs).then((moved) => {
+      if (currentLeaseRecord && moved) {
+        currentLeaseRecord = { ...currentLeaseRecord, scopeUnit: moved.unit };
+        void touchLease(leases, currentLeaseRecord);
+      }
+    });
   }
 
   /** Capture the persistency transcript for a launched browser: Playwright
@@ -163,6 +169,21 @@ export default function (pi: ExtensionAPI) {
         } else {
           currentLeaseRecord = { ...record, lastUseAt: new Date().toISOString() };
           void touchLease(leases, currentLeaseRecord);
+          // Push the systemd deadline back to (elapsed since launch plus one
+          // idle window): the flat bound now measures from this call. The
+          // scopeUnit arrives asynchronously after launch; a call racing it
+          // simply misses one extension and the next call catches up.
+          if (record.scopeUnit) {
+            void extendDeadlineScope(record.scopeUnit, record.idleTimeoutMs, Date.parse(record.bornAt)).then((extended) => {
+              if (!extended && currentLeaseRecord) {
+                // The unit is gone: the browser closed under us. Forget the
+                // lease so the next call relaunches cleanly.
+                currentLeaseRecord = null;
+                void clearLease(currentLease);
+                currentLease = null;
+              }
+            });
+          }
         }
       }
       if (session.context) {
@@ -181,10 +202,10 @@ export default function (pi: ExtensionAPI) {
         }
         // Restore this session's previous browser when one closed earlier:
         // the storage state rides the launch, the pages reopen after. A
-        // transcript past the overarching lifetime restores nothing.
+        // transcript past the idle bound restores nothing.
         const sessionId = ctx?.sessionManager?.getSessionId?.() ?? '';
         const transcript = await loadState(states, sessionId);
-        const fresh = transcript && Date.parse(transcript.savedAt) + config.maxLifetimeMs > Date.now() ? transcript : null;
+        const fresh = transcript && Date.parse(transcript.savedAt) + config.idleTimeoutMs > Date.now() ? transcript : null;
         await session.connect({ type: 'launch', browserName: 'chromium', headless: config.headless, storageState: fresh?.storageState }, DEFAULT_CONFIG);
         await recordLaunchLease(ctx);
         if (fresh && session.context) {

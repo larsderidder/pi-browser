@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { scopeBusctlArgs, scopeUnitName } from '../src/scope';
+import { scopeBusctlArgs, scopeUnitName, setRuntimeMaxArgs } from '../src/scope';
 
 describe('deadline scope', () => {
   it('builds a StartTransientUnit call holding the pids with a RuntimeMaxUSec deadline', () => {
-    const args = scopeBusctlArgs('pi-browser-session-1-1.scope', [200, 201], 24 * 60 * 60 * 1000);
+    const args = scopeBusctlArgs('pi-browser-session-1-1.scope', [200, 201], 30 * 60 * 1000);
     expect(args).toEqual([
       'pi-browser-session-1-1.scope',
       'fail',
       '2',
       'PIDs', 'au', '2', '200', '201',
-      'RuntimeMaxUSec', 't', '86400000000',
+      'RuntimeMaxUSec', 't', '1800000000',
       '0',
     ]);
   });
@@ -17,6 +17,10 @@ describe('deadline scope', () => {
   it('never builds a deadline shorter than one second', () => {
     const args = scopeBusctlArgs('u.scope', [200], 400);
     expect(args[args.indexOf('RuntimeMaxUSec') + 2]).toBe('1000000');
+  });
+
+  it('builds a SetUnitProperties call that moves the deadline', () => {
+    expect(setRuntimeMaxArgs('u.scope', '3600000000')).toEqual(['u.scope', 'true', '1', 'RuntimeMaxUSec', 't', '3600000000']);
   });
 
   it('sanitizes the session id into a valid unit name', () => {
