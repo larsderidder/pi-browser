@@ -11,7 +11,10 @@
  *
  * The extension writes a lease when it launches a browser, touches it on
  * every tool call, and removes it when it disconnects. CDP-attached browsers
- * are never leased: they are not ours to close.
+ * are never leased: they are not ours to close. On every tool call the
+ * browser's live processes move into a fresh systemd scope whose deadline is
+ * one idle window from that call (see src/scope.ts), so the file's scopeUnit
+ * names the scope that currently holds the browser.
  */
 
 import fs from 'node:fs/promises';

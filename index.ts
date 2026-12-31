@@ -31,7 +31,7 @@ import { BrowserToolResult } from './src/response';
 import { writeLease, clearLease, leaseDir, leaseExpired, touchLease } from './src/lease';
 import type { BrowserLease } from './src/lease';
 import { saveState, loadState, consumeState, stateDir } from './src/state';
-import { moveToDeadlineScope, extendDeadlineScope } from './src/scope';
+import { moveToDeadlineScope, livePids } from './src/scope';
 import type { Context } from './src/context';
 import type { Tool } from './src/tool';
 
@@ -169,18 +169,25 @@ export default function (pi: ExtensionAPI) {
         } else {
           currentLeaseRecord = { ...record, lastUseAt: new Date().toISOString() };
           void touchLease(leases, currentLeaseRecord);
-          // Push the systemd deadline back to (elapsed since launch plus one
-          // idle window): the flat bound now measures from this call. The
-          // scopeUnit arrives asynchronously after launch; a call racing it
-          // simply misses one extension and the next call catches up.
-          if (record.scopeUnit) {
-            void extendDeadlineScope(record.scopeUnit, record.idleTimeoutMs, Date.parse(record.bornAt)).then((extended) => {
-              if (!extended && currentLeaseRecord) {
-                // The unit is gone: the browser closed under us. Forget the
-                // lease so the next call relaunches cleanly.
-                currentLeaseRecord = null;
-                void clearLease(currentLease);
-                currentLease = null;
+          // Reset the flat bound to one idle window from this call: systemd
+          // keeps RuntimeMaxUSec const on a running scope, so the reset moves
+          // the browser's live processes into a fresh deadline scope and the
+          // emptied old scope is collected. A launch that missed its scope
+          // gets bounded here for the first time; a call racing the launch's
+          // move simply misses one reset and the next call catches up.
+          const live = livePids(record.pids);
+          if (live.length === 0) {
+            // Every pid is dead: the browser closed under us - its scope
+            // deadline or a SIGKILL took it. Forget the lease so the next
+            // call relaunches cleanly.
+            currentLeaseRecord = null;
+            void clearLease(currentLease);
+            currentLease = null;
+          } else {
+            void moveToDeadlineScope(live, record.sessionId, record.idleTimeoutMs).then((moved) => {
+              if (currentLeaseRecord && moved) {
+                currentLeaseRecord = { ...currentLeaseRecord, scopeUnit: moved.unit };
+                void touchLease(leases, currentLeaseRecord);
               }
             });
           }

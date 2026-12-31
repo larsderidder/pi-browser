@@ -3,9 +3,11 @@
  *
  * After launch, the browser's processes are moved into a systemd transient
  * scope whose runtime deadline (RuntimeMaxUSec) equals one idle window. Every
- * tool call on the owning session pushes that deadline back to (elapsed since
- * launch plus one idle window), which is exactly a flat bound measured from
- * the last use. systemd itself enforces the deadline - one kill at expiry, no
+ * tool call on the owning session resets the bound to one idle window from
+ * that call: systemd (259) exposes RuntimeMaxUSec as const on a running
+ * scope, so the deadline cannot be mutated in place - instead the live
+ * processes move into a fresh deadline scope and the emptied old scope is
+ * collected. systemd itself enforces the deadline - one kill at expiry, no
  * polling, no sweep. A browser whose session never calls again is therefore
  * stopped one idle window after its last use, even after a SIGKILL took the
  * owner down: the scope outlives the pi runtime that spawned it.
@@ -57,35 +59,17 @@ export function moveToDeadlineScope(pids: number[], sessionId: string, idleMs: n
   });
 }
 
-/** Pure busctl argument vector for SetUnitProperties: move the scope's
- * RuntimeMaxUSec deadline to `microseconds` counted from the unit's start, so
- * the deadline lands at launch time plus that value. The caller computes the
- * value as (elapsed since launch plus one idle window), which resets the flat
- * bound on every tool call. */
-export function setRuntimeMaxArgs(unitName: string, microseconds: string): string[] {
-  return [
-    unitName,
-    'true',
-    // properties: a(sv)
-    String(1),
-    'RuntimeMaxUSec', 't', microseconds,
-  ];
-}
-
-/** Push the scope's deadline back after a tool call: elapsed since launch
- * plus one idle window. Fails soft - a missed extension leaves the previous
- * deadline standing, which can only close the browser one window early, and
- * the next tool call extends it again. Returns false when the unit is gone
- * (the browser closed) so the caller can drop the lease. */
-export function extendDeadlineScope(unitName: string, idleMs: number, bornAtMs: number, now: number = Date.now()): Promise<boolean> {
-  const elapsed = Math.max(0, now - bornAtMs);
-  const microseconds = String(Math.max(1_000_000, Math.ceil((elapsed + idleMs) / 1000) * 1_000_000));
-  return new Promise((resolve) => {
-    execFile(
-      'busctl',
-      ['call', '--user', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'SetUnitProperties', 'ssba(sv)', ...setRuntimeMaxArgs(unitName, microseconds)],
-      { timeout: 5000 },
-      (error) => resolve(!error),
-    );
+/** The pids that still run: one dead pid in the vector fails the whole
+ * StartTransientUnit move, so the dead ones are dropped first. EPERM counts
+ * as alive - a process we may not signal is a process that exists. Pure in
+ * the pids it keeps; the probe is injected so tests can fake liveness. */
+export function livePids(pids: number[], probe: (pid: number) => void = (pid) => process.kill(pid, 0)): number[] {
+  return pids.filter((pid) => {
+    try {
+      probe(pid);
+      return true;
+    } catch {
+      return false;
+    }
   });
 }

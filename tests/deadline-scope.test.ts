@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { scopeBusctlArgs, scopeUnitName, setRuntimeMaxArgs } from '../src/scope';
+import { scopeBusctlArgs, scopeUnitName, livePids } from '../src/scope';
 
 describe('deadline scope', () => {
   it('builds a StartTransientUnit call holding the pids with a RuntimeMaxUSec deadline', () => {
@@ -19,8 +19,18 @@ describe('deadline scope', () => {
     expect(args[args.indexOf('RuntimeMaxUSec') + 2]).toBe('1000000');
   });
 
-  it('builds a SetUnitProperties call that moves the deadline', () => {
-    expect(setRuntimeMaxArgs('u.scope', '3600000000')).toEqual(['u.scope', 'true', '1', 'RuntimeMaxUSec', 't', '3600000000']);
+  it('keeps only the pids that still run', () => {
+    const probed: number[] = [];
+    const probe = (pid: number) => {
+      probed.push(pid);
+      if (pid === 201) throw new Error('ESRCH');
+    };
+    expect(livePids([200, 201, 202], probe)).toEqual([200, 202]);
+    expect(probed).toEqual([200, 201, 202]);
+  });
+
+  it('returns an empty vector when every pid is dead', () => {
+    expect(livePids([200, 201], () => { throw new Error('ESRCH'); })).toEqual([]);
   });
 
   it('sanitizes the session id into a valid unit name', () => {
